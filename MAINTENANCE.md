@@ -20,7 +20,7 @@ Run this checklist whenever OpenClaw publishes a new release:
 - gateway listens on port `18789`.
 - pnpm global is the OpenClaw core install mechanism.
 - managed user plugins live under `~/.openclaw/npm`.
-- VM100 may have a local memory sanity script at `~/.openclaw/workspace/scripts/openclaw_memory_sanity.py`.
+- The OpenClaw instance may have a local memory sanity script at `~/.openclaw/workspace/scripts/openclaw_memory_sanity.py`.
 
 ## Recovery Philosophy
 

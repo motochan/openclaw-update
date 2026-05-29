@@ -8,7 +8,7 @@ It was built after repeated update failures where package-manager state, plugin 
 
 OpenClaw updates are not always a single-package operation on long-lived hosts.
 
-On VM100, the runtime had three moving parts that could drift independently:
+On a long-lived OpenClaw instance, the runtime can have three moving parts that drift independently:
 
 - OpenClaw core installed through pnpm global packages.
 - User plugin dependencies under `~/.openclaw/npm`.
@@ -40,7 +40,7 @@ The core lesson: OpenClaw updates need to refresh the package tree, plugin metad
 9. Start services in order: Bitwarden unlock helper, gateway, then node.
 10. Verify health using `openclaw status --all` as the primary contract.
 11. Check for harness registration errors in the gateway journal.
-12. Run the VM100 memory sanity check when present.
+12. Run the OpenClaw instance memory sanity check when present.
 13. Capture post-update status, audit output, plugin doctor output, config diff, and summary metadata.
 14. Prune old local update snapshots.
 
@@ -102,7 +102,7 @@ The script considers an update healthy when:
 - gateway and node service descriptions match the current OpenClaw version;
 - no harness registration errors appear in the restart window;
 - `openclaw plugins doctor` reports no plugin issues;
-- VM100 memory sanity passes when the local checker exists.
+- OpenClaw instance memory sanity passes when the local checker exists.
 
 ## Maintenance Guidelines
 
@@ -117,7 +117,7 @@ When reviewing:
 - Preserve the pnpm shim/version check; it catches stale global shims and stale systemd paths.
 - Treat Brave plugin remnants under `.ignored` as disposable cleanup state, not a source of truth.
 - Do not remove recovery support until repeated releases prove the plugin staging race is gone.
-- Keep the memory sanity hook optional, because it is VM100-specific.
+- Keep the memory sanity hook optional, because it is instance-specific.
 - Avoid embedding secrets, hostnames that should not be public, or private config dumps in logs committed to this repo.
 
 ## Compatibility

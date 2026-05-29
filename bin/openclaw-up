@@ -15,7 +15,7 @@
 #   6. Starts services in order: bw-unlock → gateway → node
 #   7. Verifies health (status contract first, journal diagnostics second)
 #   8. Falls back to openclaw-recover.sh if health verification fails
-#   9. Runs VM100 memory sanity check when present
+#   9. Runs OpenClaw instance memory sanity check when present
 #  10. Reports version transition, config diff, audit delta, summary
 #
 # Usage:
