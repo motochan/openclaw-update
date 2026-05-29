@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+#
+# openclaw-up — OpenClaw update + restart driver
+#
+# Tested against: 2026.5.27
+# Last reviewed:  2026-05-29
+# Source of truth: ~/openclaw-scripts/openclaw-up (if under git)
+#
+# What it does:
+#   1. Snapshots state before any change (config, status, version, audit)
+#   2. Updates OpenClaw core via pnpm
+#   3. Updates user plugins
+#   4. Refreshes plugin install metadata (clears version-drift audit warnings)
+#   5. Reinstalls service units to refresh ExecStart paths after pnpm relinks
+#   6. Starts services in order: bw-unlock → gateway → node
+#   7. Verifies health (status contract first, journal diagnostics second)
+#   8. Falls back to openclaw-recover.sh if health verification fails
+#   9. Runs VM100 memory sanity check when present
+#  10. Reports version transition, config diff, audit delta, summary
+#
+# Usage:
+#   openclaw-up                    # run the update
+#   openclaw-up --dry-run          # show what it would do, no changes
+#   openclaw-up --check            # verify current install only
+#   openclaw-up --skip-recovery    # fail instead of invoking recovery
+#   openclaw-up --skip-plugin-update
+#   openclaw-up --no-restart       # update packages only; do not restart services
+#   openclaw-up --json-summary     # write machine-readable final summary
+
+set -euo pipefail
+
+# ---- Config -----------------------------------------------------------------
+
+GATEWAY_UNIT="openclaw-gateway.service"
+NODE_UNIT="openclaw-node.service"
+BW_UNIT="openclaw-bw-unlock.service"
+GATEWAY_PORT=18789
+
+TESTED_AGAINST="2026.5.27"
+RECOVERY_SCRIPT="$HOME/.local/bin/openclaw-recover.sh"
+SNAP_ROOT="$HOME/.openclaw/up-snapshots"
+LOG_DIR="$HOME/.openclaw/up-logs"
+LOCK_FILE="$HOME/.openclaw/openclaw-up.lock"
+SUMMARY_JSON=""
+RUN_STARTED="$(date -Iseconds)"
+
+# ---- Args -------------------------------------------------------------------
+
+DRY_RUN=0
+CHECK_ONLY=0
+NO_RESTART=0
+SKIP_PLUGIN_UPDATE=0
+SKIP_RECOVERY=0
+JSON_SUMMARY=0
+
+usage() {
+  sed -n '20,29p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while (($#)); do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --check) CHECK_ONLY=1 ;;
+    --no-restart) NO_RESTART=1 ;;
+    --skip-plugin-update) SKIP_PLUGIN_UPDATE=1 ;;
+    --skip-recovery) SKIP_RECOVERY=1 ;;
+    --json-summary) JSON_SUMMARY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) err "unknown argument: $1"; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# ---- Helpers ----------------------------------------------------------------
+
+log() { printf '\n==> %s\n' "$*"; }
+sublog() { printf '    %s\n' "$*"; }
+err() { printf '    ERROR: %s\n' "$*" >&2; }
+
+run() {
+  if (( DRY_RUN )); then
+    printf '    [dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+write_summary() {
+  local outcome="$1"
+  local reason="${2:-}"
+  if (( JSON_SUMMARY )) && [[ -n "${SUMMARY_JSON:-}" ]]; then
+    jq -n \
+      --arg outcome "$outcome" \
+      --arg reason "$reason" \
+      --arg started "$RUN_STARTED" \
+      --arg finished "$(date -Iseconds)" \
+      --arg version_pre "${CURRENT_VERSION:-unknown}" \
+      --arg version_post "$(openclaw --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1 || echo unknown)" \
+      --arg snapshot "${SNAP_DIR:-}" \
+      --arg log "${LOG_FILE:-}" \
+      '{outcome:$outcome,reason:$reason,started:$started,finished:$finished,version_pre:$version_pre,version_post:$version_post,snapshot:$snapshot,log:$log}' \
+      > "$SUMMARY_JSON" || true
+  fi
+}
+
+# Wait for a TCP port to start listening on localhost.
+wait_for_port() {
+  local port="$1"
+  local max_wait="${2:-30}"
+  local waited=0
+  if (( DRY_RUN )); then
+    sublog "[dry-run] would wait for port :$port"
+    return 0
+  fi
+  while ! ss -ltn "sport = :$port" 2>/dev/null | grep -q ":$port"; do
+    sleep 1
+    waited=$((waited + 1))
+    if (( waited >= max_wait )); then
+      err "gateway port $port never came up after ${max_wait}s"
+      return 1
+    fi
+  done
+  sublog "gateway listening on :$port after ${waited}s"
+}
+
+wait_for_unit_active() {
+  local unit="$1"
+  local max_wait="${2:-30}"
+  local waited=0
+  if (( DRY_RUN )); then
+    sublog "[dry-run] would wait for $unit"
+    return 0
+  fi
+  while ! systemctl --user is-active --quiet "$unit"; do
+    sleep 1
+    waited=$((waited + 1))
+    if (( waited >= max_wait )); then
+      err "$unit never became active after ${max_wait}s"
+      return 1
+    fi
+  done
+  sublog "$unit active after ${waited}s"
+}
+
+# Status contract verification. Prefer the CLI's own diagnosis over log-string
+# matching; journal checks remain as diagnostics for startup regressions.
+verify_status_contract() {
+  local status_file="$1"
+  local version
+  version="$(openclaw --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1 || echo unknown)"
+
+  openclaw status --all > "$status_file" 2>&1
+
+  grep -q "Gateway .*reachable" "$status_file" || { err "gateway is not reachable"; return 1; }
+  grep -q "Gateway service .*running" "$status_file" || { err "gateway service is not running"; return 1; }
+  grep -q "Node service .*running" "$status_file" || { err "node service is not running"; return 1; }
+  grep -q "Telegram.*OK" "$status_file" || { err "Telegram channel is not OK"; return 1; }
+  grep -q "WhatsApp.*OK" "$status_file" || { err "WhatsApp channel is not OK"; return 1; }
+  grep -q "credential available in gateway runtime" "$status_file" || { err "channel credentials are not loaded in gateway runtime"; return 1; }
+  grep -qE "Agents .* [1-9][0-9]* active" "$status_file" || { err "no active agent reported"; return 1; }
+
+  if [[ "$version" != unknown ]]; then
+    systemctl --user show "$GATEWAY_UNIT" --property=Description 2>/dev/null | grep -q "v$version" \
+      || { err "gateway unit description does not match v$version"; return 1; }
+    systemctl --user show "$NODE_UNIT" --property=Description 2>/dev/null | grep -q "v$version" \
+      || { err "node unit description does not match v$version"; return 1; }
+  fi
+}
+
+# $1 = timeout seconds (default 90)
+# $2 = ISO-8601 timestamp to use as --since anchor (default: "2 minutes ago")
+verify_health() {
+  local timeout="${1:-90}"
+  local since="${2:-2 minutes ago}"
+  local waited=0
+
+  if (( DRY_RUN )); then
+    sublog "[dry-run] would verify health"
+    return 0
+  fi
+
+  while (( waited < timeout )); do
+    local ok=1
+
+    if ! verify_status_contract "${SNAP_DIR:-/tmp}/status-verify.txt"; then
+      ok=0
+    fi
+
+    # Harness registration errors are still easier to catch in the journal.
+    if journalctl --user -u "$GATEWAY_UNIT" \
+          --since "$since" --output=cat 2>/dev/null \
+          | grep -q "harness is not registered"; then
+      sublog "harness registration error detected — recovery likely needed"
+      return 1
+    fi
+
+    if (( ok )); then
+      sublog "health checks passed after ${waited}s"
+      return 0
+    fi
+
+    sleep 5
+    waited=$((waited + 5))
+    if (( waited % 30 == 0 )); then
+      sublog "still verifying health (${waited}/${timeout}s)"
+    fi
+  done
+
+  err "health verification did not pass within ${timeout}s"
+  sublog "recent gateway/node logs:"
+  journalctl --user -u "$GATEWAY_UNIT" -u "$NODE_UNIT" --since "$since" -n 80 --output=cat 2>/dev/null \
+    | sed 's/^/    /' || true
+  return 1
+}
+
+run_memory_sanity() {
+  local script="$HOME/.openclaw/workspace/scripts/openclaw_memory_sanity.py"
+  if (( DRY_RUN )); then
+    sublog "[dry-run] would run memory sanity check when present"
+    return 0
+  fi
+  if [[ -f "$script" ]]; then
+    python3 "$script"
+  else
+    sublog "memory sanity script not found; skipping: $script"
+  fi
+}
+
+prune_old_snapshots() {
+  if (( DRY_RUN )); then
+    sublog "[dry-run] would prune update snapshots older than 30 days"
+    return 0
+  fi
+  find "$SNAP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +30 -print -exec rm -rf {} + 2>/dev/null \
+    | sed 's/^/    pruned old snapshot: /' || true
+}
+
+# ---- Error trap -------------------------------------------------------------
+
+on_error() {
+  local exit_code=$?
+  local line=${BASH_LINENO[0]:-?}
+  echo
+  err "openclaw-up FAILED at line $line (exit $exit_code)"
+  if [[ -n "${SNAP_DIR:-}" ]]; then
+    sublog "snapshot:  $SNAP_DIR"
+  fi
+  sublog "recovery:  $RECOVERY_SCRIPT"
+  sublog "logs:      journalctl --user -u $GATEWAY_UNIT -u $NODE_UNIT -n 80"
+  write_summary "failed" "line $line exit $exit_code"
+  exit "$exit_code"
+}
+trap on_error ERR
+
+# ---- Lock + run log ----------------------------------------------------------
+
+if (( ! DRY_RUN )); then
+  mkdir -p "$LOG_DIR"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    err "another openclaw-up run is already active: $LOCK_FILE"
+    exit 1
+  fi
+  LOG_FILE="$LOG_DIR/openclaw-up-$(date +%Y%m%d-%H%M%S).log"
+  SUMMARY_JSON="$LOG_DIR/openclaw-up-$(date +%Y%m%d-%H%M%S).summary.json"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  sublog "log: $LOG_FILE"
+else
+  sublog "[dry-run] would take exclusive lock: $LOCK_FILE"
+fi
+
+# ---- Version-tested checkpoint ----------------------------------------------
+# Extract the semver-like version (first field), ignoring the trailing git hash.
+# Example output: "2026.5.6 (c97b9f7)" → "2026.5.6"
+CURRENT_VERSION="$(openclaw --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1 || echo unknown)"
+if [[ "$CURRENT_VERSION" != unknown && "$CURRENT_VERSION" != "$TESTED_AGAINST"* ]]; then
+  echo "WARNING: openclaw-up was tested against $TESTED_AGAINST"
+  echo "         current version is $CURRENT_VERSION"
+  echo "         review the changelog for breaking changes:"
+  echo "           https://github.com/openclaw/openclaw/releases"
+  if (( ! DRY_RUN )); then
+    if [[ -t 0 ]]; then
+      read -rp "         continue? [y/N] " ok
+      [[ "$ok" == "y" ]] || exit 0
+    else
+      sublog "non-interactive: proceeding past version mismatch"
+    fi
+  fi
+fi
+
+if (( CHECK_ONLY )); then
+  log "[check] Verifying current OpenClaw install"
+  SNAP_DIR="$(mktemp -d)"
+  verify_status_contract "$SNAP_DIR/status-check.txt"
+  run_memory_sanity
+  openclaw plugins doctor
+  sublog "check passed"
+  write_summary "checked" ""
+  exit 0
+fi
+
+# ---- [0/8] Pre-flight snapshot ----------------------------------------------
+
+log "[0/8] Pre-flight snapshot"
+if (( ! DRY_RUN )); then
+  mkdir -p "$SNAP_ROOT" "$LOG_DIR"
+fi
+SNAP_DIR="$SNAP_ROOT/$(date +%Y%m%d-%H%M%S)"
+run mkdir -p "$SNAP_DIR"
+
+if (( ! DRY_RUN )); then
+  cp ~/.openclaw/openclaw.json "$SNAP_DIR/openclaw.json"
+  openclaw --version           > "$SNAP_DIR/version-pre.txt" 2>&1 || true
+  openclaw status --all        > "$SNAP_DIR/status-pre.txt"  2>&1 || true
+  openclaw security audit      > "$SNAP_DIR/audit-pre.txt"   2>&1 || true
+fi
+sublog "snapshot: $SNAP_DIR"
+
+# ---- [1/8] Update OpenClaw core --------------------------------------------
+
+log "[1/8] Updating OpenClaw core (pnpm global)"
+# pnpm v10: update -g works but ignores build scripts (postinstall runs anyway in practice).
+# pnpm v11: update -g dropped --allow-build support; use add -g with explicit flag instead.
+# Using add -g with --allow-build covers both versions cleanly.
+# Resolve @latest first; if pnpm resolves to the already-installed version
+# (cache hit), force upgrade by pinning the explicit registry version.
+LATEST_VER="$(pnpm view openclaw version 2>/dev/null | head -1 || echo '')"
+if [[ -n "$LATEST_VER" ]]; then
+  run pnpm add -g --allow-build=openclaw "openclaw@${LATEST_VER}"
+else
+  run pnpm add -g --allow-build=openclaw openclaw@latest
+fi
+
+# Verify the shim actually advanced. pnpm v11 moved the global bin from
+# ~/.local/share/pnpm/openclaw to ~/.local/share/pnpm/bin/openclaw; after a
+# major pnpm bump the old shim becomes a stale orphan hardcoded to the prior
+# version's store path. Detect mismatch by comparing pnpm's recorded global
+# version against what `openclaw --version` actually invokes.
+if (( ! DRY_RUN )); then
+  PNPM_VERSION="$(pnpm list -g openclaw --depth=0 --json 2>/dev/null \
+    | jq -r '.[0].dependencies.openclaw.version // empty')"
+  RUNNING_VERSION="$(openclaw --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1)"
+  if [[ -n "$PNPM_VERSION" && "$PNPM_VERSION" != "$RUNNING_VERSION" ]]; then
+    err "shim/store version mismatch: pnpm has $PNPM_VERSION, openclaw --version reports $RUNNING_VERSION"
+    sublog "stale shim — fix: rm ~/.local/share/pnpm/bin/openclaw && pnpm add -g --force --allow-build=openclaw openclaw@$PNPM_VERSION"
+    exit 1
+  fi
+  sublog "shim verified: openclaw $RUNNING_VERSION"
+fi
+
+# ---- [2/8] Update user plugins ---------------------------------------------
+
+log "[2/8] Updating user plugins (~/.openclaw/npm)"
+# Defensive: quarantined plugins in node_modules/.ignored/ (from prior failed
+# installs) poison the security scanner — it walks the entire tree and aborts
+# all subsequent plugin operations. Most common offender: failed brave-plugin.
+if (( SKIP_PLUGIN_UPDATE )); then
+  sublog "skipping user plugin update by request"
+elif [[ -d ~/.openclaw/npm/node_modules/.ignored ]]; then
+  sublog "cleaning quarantined plugins in node_modules/.ignored/"
+  run rm -rf ~/.openclaw/npm/node_modules/.ignored
+fi
+if (( SKIP_PLUGIN_UPDATE )); then
+  :
+elif [[ -d ~/.openclaw/npm ]]; then
+  ( cd ~/.openclaw/npm && run pnpm update ) || true
+  # Approve any new build scripts non-interactively (e.g. sharp, baileys, koffi)
+  ( cd ~/.openclaw/npm && run pnpm approve-builds --all ) || true
+else
+  sublog "no ~/.openclaw/npm directory; skipping"
+fi
+
+# ---- [3/8] Refresh plugin install metadata ---------------------------------
+
+# Clears the plugins.installs_version_drift audit warning by syncing OpenClaw's
+# recorded plugin versions with what's actually installed. This is separate
+# from `pnpm update` above, which updates the npm packages themselves.
+log "[3/8] Refreshing plugin install metadata"
+if (( SKIP_PLUGIN_UPDATE )); then
+  sublog "skipping plugin install metadata refresh by request"
+else
+  run openclaw plugins update --all
+fi
+
+if (( NO_RESTART )); then
+  sublog "--no-restart requested; stopping before service changes"
+  write_summary "updated_no_restart" ""
+  exit 0
+fi
+
+# ---- [4/8] Stop services ----------------------------------------------------
+
+log "[4/8] Stopping services"
+# Note: if stop returns non-zero we proceed (units may already be down or
+# in failed state), but we log it rather than swallowing silently.
+if ! run systemctl --user stop "$NODE_UNIT" "$GATEWAY_UNIT"; then
+  sublog "stop returned non-zero; proceeding (units may already be down)"
+fi
+
+# ---- [5/8] Reinstall service units -----------------------------------------
+
+# Reinstalling refreshes ExecStart paths and version metadata in the unit
+# files after pnpm relinks the OpenClaw binary. Without this, services start
+# but may run the old version. Required at least through 2026.5.x.
+log "[5/8] Reinstalling service units"
+run openclaw node uninstall || true
+run openclaw gateway uninstall || true
+run openclaw gateway install
+run openclaw node install
+
+# ---- [6/8] Start services in order -----------------------------------------
+
+# Order: bw-unlock first (its Restart= policy means start may return before
+# active state, so we poll), then gateway (must own port 18789 before node
+# tries to connect), then node.
+log "[6/8] Starting services (bw-unlock → gateway → node)"
+# Anchor for journalctl --since in verify_health; must be set before any
+# systemctl start calls so the full restart window is covered.
+RESTART_TS="$(date -Iseconds)"
+run systemctl --user restart "$BW_UNIT" || true
+wait_for_unit_active "$BW_UNIT" 30
+
+run systemctl --user start "$GATEWAY_UNIT"
+wait_for_port "$GATEWAY_PORT" 30
+
+run systemctl --user start "$NODE_UNIT"
+(( DRY_RUN )) || sleep 3
+
+# ---- [7/8] Verify health (recover if needed) -------------------------------
+
+log "[7/8] Verifying health"
+if verify_health 90 "${RESTART_TS:-2 minutes ago}"; then
+  sublog "normal restart produced healthy state"
+else
+  sublog "normal restart did not produce healthy state"
+  if (( SKIP_RECOVERY )); then
+    err "recovery skipped by request"
+    exit 1
+  fi
+  sublog "invoking recovery script: $RECOVERY_SCRIPT"
+  echo
+
+  # Track recovery invocations so we can tell, over time, whether the
+  # recovery script is still earning its keep or has become a relic.
+  if (( ! DRY_RUN )); then
+    echo "$(date -Iseconds) openclaw-up→recovery on $CURRENT_VERSION" \
+      >> "$LOG_DIR/recovery-invocations.log"
+  fi
+
+  if [[ -x "$RECOVERY_SCRIPT" ]]; then
+    run "$RECOVERY_SCRIPT" --force
+  else
+    err "recovery script not found or not executable: $RECOVERY_SCRIPT"
+    exit 1
+  fi
+
+  # Recovery script does its own verification; if it succeeded we're healthy.
+  # If it failed, set -e at top of script will have already exited.
+  sublog "recovery completed"
+fi
+
+# ---- [8/8] Final report -----------------------------------------------------
+
+log "[8/8] Status"
+if (( ! DRY_RUN )); then
+  openclaw status --all
+
+  # Capture post-update state alongside pre-update for the snapshot
+  openclaw --version           > "$SNAP_DIR/version-post.txt" 2>&1 || true
+  openclaw status --all        > "$SNAP_DIR/status-post.txt"  2>&1 || true
+  openclaw security audit      > "$SNAP_DIR/audit-post.txt"   2>&1 || true
+  openclaw plugins doctor        > "$SNAP_DIR/plugins-doctor-post.txt" 2>&1 || true
+
+  echo
+  log "Version transition"
+  diff "$SNAP_DIR/version-pre.txt" "$SNAP_DIR/version-post.txt" || true
+
+  echo
+  log "Config diff"
+  if diff "$SNAP_DIR/openclaw.json" ~/.openclaw/openclaw.json \
+       > "$SNAP_DIR/config-diff.txt" 2>&1; then
+    sublog "no config changes"
+  else
+    cat "$SNAP_DIR/config-diff.txt"
+  fi
+
+  # Validate the post-update config still parses, since the updater can
+  # rewrite it. If this fails, something went badly wrong.
+  if ! jq empty ~/.openclaw/openclaw.json 2>/dev/null; then
+    err "post-update openclaw.json is not valid JSON"
+    exit 1
+  fi
+
+  echo
+  log "Audit delta"
+  if diff "$SNAP_DIR/audit-pre.txt" "$SNAP_DIR/audit-post.txt" \
+       > "$SNAP_DIR/audit-diff.txt" 2>&1; then
+    sublog "no audit changes"
+  else
+    cat "$SNAP_DIR/audit-diff.txt"
+  fi
+
+  echo
+  log "Memory sanity"
+  run_memory_sanity
+
+  echo
+  log "Retention"
+  prune_old_snapshots
+fi
+
+echo
+log "Done. Service descriptions:"
+systemctl --user show "$GATEWAY_UNIT" "$NODE_UNIT" \
+  --property=Description --property=ActiveState 2>/dev/null \
+  | sed 's/^/    /'
+
+echo
+sublog "snapshot retained at: $SNAP_DIR"
+if [[ -n "${LOG_FILE:-}" ]]; then
+  sublog "log retained at:      $LOG_FILE"
+fi
+write_summary "success" ""

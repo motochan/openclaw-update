@@ -1,0 +1,7 @@
+*.log
+*.tmp
+*.bak
+.DS_Store
+up-snapshots/
+up-logs/
+node_modules/
